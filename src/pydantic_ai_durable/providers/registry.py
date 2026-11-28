@@ -137,7 +137,7 @@ class ModelsRegistry:
 
     def _infer_default_model(self) -> Model:
         if "openrouter" in self._providers or os.environ.get("OPENROUTER_API_KEY"):
-            return self.resolve_model("openrouter:openai/gpt-6-luna")
+            return self.resolve_model("openrouter:openai/gpt-4o-mini")
         if "openai" in self._providers or os.environ.get("OPENAI_API_KEY"):
             return self.resolve_model("openai:gpt-4o-mini")
         if "anthropic" in self._providers or os.environ.get("ANTHROPIC_API_KEY"):

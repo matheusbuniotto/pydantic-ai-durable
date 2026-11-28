@@ -57,7 +57,7 @@ def get_eval_agent(fallback_text: str = "ok") -> tuple[Agent[Any, str], str]:
     groq_key = os.environ.get("GROQ_API_KEY")
 
     if openrouter_key and not openrouter_key.startswith("sk-or-placeholder"):
-        return Agent("openrouter:openai/gpt-6-luna"), "openrouter:openai/gpt-6-luna"
+        return Agent("openrouter:openai/gpt-4o-mini"), "openrouter:openai/gpt-4o-mini"
     elif openai_key and not openai_key.startswith("sk-placeholder"):
         return Agent("openai:gpt-4o-mini"), "openai:gpt-4o-mini"
     elif anthropic_key:
@@ -531,16 +531,15 @@ async def test_eval_9_durable_saga_reverse_rollback(tmp_path: Path) -> None:
         assert any("compensate_released" in step for step in audit_trail)
 
 
-def test_openrouter_gpt_luna_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate OpenRouter configuration and resolution for GPT-6 Luna."""
+def test_openrouter_default_model_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate OpenRouter configuration and shortcut normalization."""
     from pydantic_ai_durable import normalize_model_name
 
-    assert normalize_model_name("gpt-luna 6") == "openrouter:openai/gpt-6-luna"
-    assert normalize_model_name("gpt-6-luna") == "openrouter:openai/gpt-6-luna"
-    assert normalize_model_name("openai/gpt-6-luna") == "openrouter:openai/gpt-6-luna"
-    assert normalize_model_name("gpt-luna") == "openrouter:openai/gpt-6-luna"
+    assert normalize_model_name("openrouter:gpt-4o-mini") == "openrouter:openai/gpt-4o-mini"
+    assert normalize_model_name("gpt-4o-mini") == "openai:gpt-4o-mini"
+    assert normalize_model_name("claude-sonnet-4-5") == "anthropic:claude-sonnet-4-5"
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-mock-testing-key")
     agent, model_id = get_eval_agent()
-    assert model_id == "openrouter:openai/gpt-6-luna"
-    assert getattr(agent.model, "model_name", None) == "openai/gpt-6-luna"
+    assert model_id == "openrouter:openai/gpt-4o-mini"
+    assert getattr(agent.model, "model_name", None) == "openai/gpt-4o-mini"

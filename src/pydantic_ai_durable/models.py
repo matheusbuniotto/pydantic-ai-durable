@@ -217,17 +217,17 @@ class SagaStepRecord(BaseModel):
 
 
 def normalize_model_name(model_name: str | None) -> str | None:
-    """Normalize model identifiers and shortcuts like 'gpt-luna 6'."""
+    """Normalize model identifiers and common provider shortcuts."""
     if not model_name:
         return None
     cleaned = model_name.strip().lower().replace(" ", "-")
-    if cleaned in (
-        "gpt-luna-6",
-        "gpt-6-luna",
-        "gpt-luna",
-        "openai/gpt-6-luna",
-        "openrouter:gpt-6-luna",
-        "openrouter:openai/gpt-6-luna",
-    ):
-        return "openrouter:openai/gpt-6-luna"
+    shortcuts = {
+        "gpt-4o-mini": "openai:gpt-4o-mini",
+        "gpt-4o": "openai:gpt-4o",
+        "openrouter:gpt-4o-mini": "openrouter:openai/gpt-4o-mini",
+        "claude-sonnet-4-5": "anthropic:claude-sonnet-4-5",
+        "claude-3-5-haiku": "anthropic:claude-3-5-haiku-latest",
+    }
+    if cleaned in shortcuts:
+        return shortcuts[cleaned]
     return model_name

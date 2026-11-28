@@ -225,6 +225,40 @@ def durable_tool(
     return decorator
 
 
+def _extract_args_dict(
+    fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        sig = inspect.signature(fn)
+        bound = sig.bind_partial(*args, **kwargs)
+        return {
+            k: v
+            for k, v in bound.arguments.items()
+            if type(v).__name__ != "RunContext" and k != "ctx"
+        }
+    except Exception:
+        return {k: v for k, v in kwargs.items() if type(v).__name__ != "RunContext" and k != "ctx"}
+
+
+async def _invoke_tool_fn(
+    fn: Callable[..., Any],
+    is_async: bool,
+    exec_args: tuple[Any, ...],
+    exec_kwargs: dict[str, Any],
+    timeout_seconds: float | None,
+) -> Any:
+    if is_async:
+        if timeout_seconds is not None:
+            return await asyncio.wait_for(fn(*exec_args, **exec_kwargs), timeout=timeout_seconds)
+        return await fn(*exec_args, **exec_kwargs)
+    if timeout_seconds is not None:
+        return await asyncio.wait_for(
+            asyncio.to_thread(fn, *exec_args, **exec_kwargs),
+            timeout=timeout_seconds,
+        )
+    return fn(*exec_args, **exec_kwargs)
+
+
 def _create_tool_wrapper(
     fn: Callable[..., Any],
     policy: ReplayPolicy,
@@ -236,27 +270,19 @@ def _create_tool_wrapper(
 ) -> Any:
     tool_name = name if name is not None else fn.__name__
     is_async = inspect.iscoroutinefunction(fn)
+    must_wrap_async = (
+        is_async
+        or policy == ReplayPolicy.UNSAFE
+        or require_approval
+        or getattr(fn, "_requires_approval", False)
+    )
 
-    if is_async:
+    if must_wrap_async:
 
         @functools.wraps(fn)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             ctx = current_durable_context.get()
-
-            try:
-                sig = inspect.signature(fn)
-                bound = sig.bind_partial(*args, **kwargs)
-                args_dict = {
-                    k: v
-                    for k, v in bound.arguments.items()
-                    if type(v).__name__ != "RunContext" and k != "ctx"
-                }
-            except Exception:
-                args_dict = {
-                    k: v
-                    for k, v in kwargs.items()
-                    if type(v).__name__ != "RunContext" and k != "ctx"
-                }
+            args_dict = _extract_args_dict(fn, args, kwargs)
 
             call_info = ToolCallInfo(
                 name=tool_name,
@@ -312,6 +338,7 @@ def _create_tool_wrapper(
                 needs_approval = (
                     require_approval
                     or getattr(fn, "_requires_approval", False)
+                    or getattr(wrapper, "_requires_approval", False)
                     or (decision is not None and getattr(decision, "require_approval", False))
                 )
                 if needs_approval:
@@ -320,6 +347,7 @@ def _create_tool_wrapper(
                     prompt_template = (
                         approval_prompt
                         or getattr(fn, "_approval_prompt", None)
+                        or getattr(wrapper, "_approval_prompt", None)
                         or (getattr(decision, "approval_prompt", None) if decision else None)
                     )
                     raise ApprovalRequiredError(
@@ -329,25 +357,26 @@ def _create_tool_wrapper(
                         prompt_message=prompt_template
                         or f"Approve execution of tool '{tool_name}'",
                     )
-                if timeout_seconds is not None:
-                    res = await asyncio.wait_for(
-                        fn(*exec_args, **exec_kwargs), timeout=timeout_seconds
-                    )
-                else:
-                    res = await fn(*exec_args, **exec_kwargs)
+                res = await _invoke_tool_fn(fn, is_async, exec_args, exec_kwargs, timeout_seconds)
                 return await global_extension_registry.run_after_tool(call_info, res, hook_ctx)
 
             needs_approval = (
                 require_approval
                 or getattr(fn, "_requires_approval", False)
+                or getattr(wrapper, "_requires_approval", False)
                 or (decision is not None and getattr(decision, "require_approval", False))
             )
             prompt_template = (
                 approval_prompt
                 or getattr(fn, "_approval_prompt", None)
+                or getattr(wrapper, "_approval_prompt", None)
                 or (getattr(decision, "approval_prompt", None) if decision else None)
             )
-            appr_timeout = approval_timeout_seconds or getattr(fn, "_approval_timeout", None)
+            appr_timeout = (
+                approval_timeout_seconds
+                or getattr(fn, "_approval_timeout", None)
+                or getattr(wrapper, "_approval_timeout", None)
+            )
 
             if needs_approval:
                 appr = await ctx.storage.get_approval_by_task_and_tool(ctx.task_id, tool_name)
@@ -523,12 +552,7 @@ def _create_tool_wrapper(
             await ctx.storage.record_tool_started(record)
 
             try:
-                if timeout_seconds is not None:
-                    res = await asyncio.wait_for(
-                        fn(*exec_args, **exec_kwargs), timeout=timeout_seconds
-                    )
-                else:
-                    res = await fn(*exec_args, **exec_kwargs)
+                res = await _invoke_tool_fn(fn, is_async, exec_args, exec_kwargs, timeout_seconds)
 
                 sanitized = await global_extension_registry.run_after_tool(call_info, res, hook_ctx)
                 result_json = _serialize_result(sanitized)
@@ -546,21 +570,7 @@ def _create_tool_wrapper(
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             ctx = current_durable_context.get()
-
-            try:
-                sig = inspect.signature(fn)
-                bound = sig.bind_partial(*args, **kwargs)
-                args_dict = {
-                    k: v
-                    for k, v in bound.arguments.items()
-                    if type(v).__name__ != "RunContext" and k != "ctx"
-                }
-            except Exception:
-                args_dict = {
-                    k: v
-                    for k, v in kwargs.items()
-                    if type(v).__name__ != "RunContext" and k != "ctx"
-                }
+            args_dict = _extract_args_dict(fn, args, kwargs)
 
             call_info = ToolCallInfo(
                 name=tool_name,
@@ -617,6 +627,28 @@ def _create_tool_wrapper(
             else:
                 exec_args = args
                 exec_kwargs = kwargs
+
+            needs_approval = (
+                require_approval
+                or getattr(fn, "_requires_approval", False)
+                or getattr(wrapper, "_requires_approval", False)
+                or (decision is not None and getattr(decision, "require_approval", False))
+            )
+            if needs_approval:
+                from pydantic_ai_durable.tasks.approvals import ApprovalRequiredError
+
+                prompt_template = (
+                    approval_prompt
+                    or getattr(fn, "_approval_prompt", None)
+                    or getattr(wrapper, "_approval_prompt", None)
+                    or (getattr(decision, "approval_prompt", None) if decision else None)
+                )
+                raise ApprovalRequiredError(
+                    challenge_token="sync-appr",
+                    tool_name=tool_name,
+                    args=args_dict,
+                    prompt_message=prompt_template or f"Approve execution of tool '{tool_name}'",
+                )
 
             if ctx is None:
                 res = fn(*exec_args, **exec_kwargs)
