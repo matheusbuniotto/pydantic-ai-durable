@@ -30,14 +30,17 @@ uv run python examples/crash_recovery.py
 ```
 
 ```text
-Run 1: starting (will crash during deploy)
+Run 1: starting (will crash during 'deploy')
   [tool] running step: provision
   [tool] running step: migrate
   [tool] running step: deploy
   [tool] 💥 process killed mid-deploy (simulated kill -9)
 
 Run 2: restarting the same process
-  ♻️  recovered task: unsafe tools sealed (NOT re-run): 1, safe tools replayed: 0
+  ♻️  recovered task task-...: running -> running, unsafe tools sealed (NOT re-run): 1, safe tools replayed: 0
+  📋 skipping already-committed/sealed steps: ['deploy', 'migrate', 'provision']
+  [tool] running step: verify
+  ✅ agent says: All steps finished.
 ```
 
 The mutating `deploy` step is never silently repeated; safe read-only tools are replayed.
@@ -86,8 +89,8 @@ async def main():
     # 3. Resume any unfinished work from previous runs
     await harness.resume()
 
-    # 4. Open root channel (shortcuts like "gpt-luna 6", dict specs, or Agent instances)
-    root = await harness.root({"agent": {"model": "openrouter:openai/gpt-6-luna"}})
+    # 4. Open root channel (shortcuts like "gpt-4o-mini", dict specs, or Agent instances)
+    root = await harness.root({"agent": {"model": "openrouter:openai/gpt-4o-mini"}})
 
     # 5. Submit with idempotent requestId (safe against network retries)
     result = await root.submit({"content": "Audit cluster health", "requestId": "job-001"})
@@ -107,7 +110,7 @@ asyncio.run(main())
 | :--- | :--- | :--- |
 | **Prevent double-charging on crash** | `@durable_tool(replay="unsafe")` | Halts duplicate runs; preserves partial output |
 | **Auto-rerun safe lookups on crash** | `@durable_tool(replay="safe")` | Re-runs read-only tools without user prompt |
-| **Ask a human before dropping a table** | `@approval_gate` | Pauses turn, generates challenge token |
+| **Ask a human before dropping a table** | `@durable_tool(require_approval=True)` | Pauses turn, generates challenge token |
 | **Roll back multi-step cloud steps** | `@define_saga` | Fan-out child tasks + reverse rollback |
 | **Branch into a "what-if" experiment** | `conv.fork()` | Zero-copy transcript DAG off any message |
 | **Inject mid-turn steering message** | `harness.steer("...")` | Prioritizes instructions in next step |
@@ -135,7 +138,7 @@ async def search_database(query: str) -> str:
 # UNSAFE: Mutating calls are NEVER repeated automatically
 @durable_tool(replay="unsafe")
 async def charge_customer(amount: int, customer_id: str) -> str:
-    set_tool_partial_output("Connecting to payment gateway...")
+    await set_tool_partial_output("Connecting to payment gateway...")
     # charge logic...
     return f"Charged ${amount} to {customer_id}"
 ```
@@ -147,11 +150,15 @@ async def charge_customer(amount: int, customer_id: str) -> str:
 Pause turn execution for sensitive operations and wait for human operator intervention:
 
 ```python
-from pydantic_ai_durable import approval_gate, DurableHarness
+from pydantic_ai_durable import DurableHarness, durable_tool
 
 
 # Intercept sensitive actions and generate challenge token
-@approval_gate(description="Approve database migration on production")
+@durable_tool(
+    replay="unsafe",
+    require_approval=True,
+    approval_prompt="Approve database migration on production",
+)
 async def drop_production_table(table_name: str) -> str:
     return f"Dropped {table_name}"
 
@@ -159,7 +166,7 @@ async def drop_production_table(table_name: str) -> str:
 # The agent turn pauses with TaskStatus.WAITING ("waiting_approval").
 # External operator reviews challenge token and approves (with optional argument rewrite):
 await harness.resolve_approval(
-    token=challenge_token,
+    challenge_token=challenge_token,
     approved=True,
     override_args={"table_name": "users_backup"},  # Redirect to safe table
 )
@@ -172,7 +179,7 @@ await harness.resolve_approval(
 Orchestrate complex distributed workflows with parallel fan-out and automatic reverse rollback:
 
 ```python
-from pydantic_ai_durable import define_saga, SagaContext, SagaResult, SagaPolicy
+from pydantic_ai_durable import SagaContext, SagaPolicy, SagaResult, define_saga
 
 
 @define_saga(name="cloud.provision_cluster", initial_step="reserve_nodes")
@@ -182,9 +189,12 @@ class ProvisionClusterSaga:
         w1 = await ctx.spawn_child("cloud.reserve", {"type": "gpu-h100"})
         w2 = await ctx.spawn_child("cloud.reserve", {"type": "cpu-m6i"})
 
-        # Await with fail-fast cascade
-        await ctx.wait_for_children(policy=SagaPolicy.FAIL_FAST)
-        return ctx.transition_to("configure_network")
+        # Wait for children with fail-fast cascade before transitioning
+        return ctx.wait_on(
+            [w1.task_id, w2.task_id],
+            next_step="configure_network",
+            policy=SagaPolicy.FAIL_FAST,
+        )
 
     async def configure_network(self, ctx: SagaContext) -> SagaResult:
         # If this step raises an error, compensate_reserve_nodes runs automatically!
@@ -205,7 +215,7 @@ Branch a conversation off any historical message in `O(1)` time without duplicat
 ```python
 # Fork off specific answer entry
 thread = await conv.fork(
-    entry_id=entry.entry_id,
+    fork_entry_id=entry.entry_id,
     new_conversation_id="conv-speculation-1",
 )
 
@@ -228,11 +238,13 @@ view = await harness.view_state()
 print("Current turn count:", len(view.value.transcript))
 
 # Subscribe to real-time incremental updates
-unsubscribe = view.subscribe(lambda state: print("Updated active tasks:", state.active_tasks))
+unsubscribe = view.subscribe(
+    lambda state: print("Status:", state.status, "Active task:", state.active_task)
+)
 
-# Or consume high-level agent event stream
+# Or consume high-level typed agent event stream
 async for event in harness.watch_events():
-    print(f"[{event.event_type}] {event.payload}")
+    print(f"[{event.event_type}] {event}")
 ```
 
 ---
@@ -320,17 +332,17 @@ audit_storage = JsonlStorage("audit_trail.jsonl")
 Every pull request is verified across unit test suites, and real AI provider evaluations:
 
 ```bash
-# Run 148 unit & behavioral tests
-uv run pytest
+# Run unit & behavioral tests
+uv run --extra dev pytest
 
-# Run the 9 core behavioral evaluations (high-fidelity fallback)
+# Run the 9 core behavioral evaluations (offline FunctionModel harness)
 uv run python evals/run_evals.py
 
-# Run evaluations with OpenRouter & GPT-6 Luna
+# Run evaluations with OpenRouter (or OpenAI / Anthropic / Gemini / Groq)
 OPENROUTER_API_KEY=sk-or-v1-... uv run python evals/run_evals.py
 
-# Or specify model shortcuts directly
-uv run python evals/run_evals.py --model "gpt-luna 6"
+# Or specify a model directly
+uv run python evals/run_evals.py --model "openai:gpt-4o-mini"
 ```
 
 ---

@@ -9,6 +9,7 @@ Runs offline (no API key). Usage:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -16,10 +17,10 @@ import tempfile
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from pydantic_ai_durable import Harness, SqliteStorage, durable_tool
+from pydantic_ai_durable import Harness, SqliteStorage, ToolInvocationStatus, durable_tool
 
 STEPS = ["provision", "migrate", "deploy", "verify"]
 
@@ -35,27 +36,56 @@ async def run_step(name: str) -> str:
     return f"{name}: ok"
 
 
-def scripted_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    done = sum(isinstance(p, ToolReturnPart) for m in messages for p in m.parts)
-    if done < len(STEPS):
-        return ModelResponse(parts=[ToolCallPart("run_step", {"name": STEPS[done]})])
-    return ModelResponse(parts=[TextPart("All steps finished.")])
+def make_scripted_model(already_handled: set[str]):
+    def scripted_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        called = {
+            p.args_as_dict().get("name")
+            for m in messages
+            for p in m.parts
+            if isinstance(p, ToolCallPart) and p.tool_name == "run_step"
+        }
+        seen = already_handled | called
+        for step in STEPS:
+            if step not in seen:
+                return ModelResponse(parts=[ToolCallPart("run_step", {"name": step})])
+        return ModelResponse(parts=[TextPart("All steps finished.")])
+
+    return scripted_model
 
 
 async def worker(db: str) -> None:
-    agent = Agent(FunctionModel(scripted_model), tools=[run_step])
-    harness = await Harness.open(SqliteStorage(db), agent=agent)
+    storage = SqliteStorage(db)
+    harness = await Harness.open(storage, conversation_id="release-pipeline")
     reports = await harness.resume()
+
+    already_handled: set[str] = set()
     for r in reports:
         print(
             f"  ♻️  recovered task {r.task_id}: {r.previous_status.value} -> {r.new_status.value}, "
             f"unsafe tools sealed (NOT re-run): {r.unsafe_tools_interrupted}, "
-            f"safe tools replayed: {r.safe_tools_replayed}"
+            f"safe tools replayed: {r.safe_tools_replayed}",
+            flush=True,
         )
+        invocations = await storage.get_tool_invocations_by_task(r.task_id)
+        for inv in invocations:
+            step_name = json.loads(inv.args_json).get("name")
+            if step_name and inv.status in (
+                ToolInvocationStatus.COMPLETED,
+                ToolInvocationStatus.INTERRUPTED,
+            ):
+                already_handled.add(step_name)
+        print(
+            f"  📋 skipping already-committed/sealed steps: {sorted(already_handled)}",
+            flush=True,
+        )
+
+    agent = Agent(FunctionModel(make_scripted_model(already_handled)), tools=[run_step])
+    root = await harness.root(agent=agent)
     if not reports:
-        root = await harness.root()
         result = await root.submit({"content": "Ship it", "requestId": "ship-001"})
-        print(f"  ✅ agent says: {result.output}")
+    else:
+        result = await root.submit({"content": "Continue remaining steps", "requestId": "ship-002"})
+    print(f"  ✅ agent says: {result.output}", flush=True)
     await harness.close()
 
 

@@ -37,8 +37,8 @@ async def test_create_models_registry():
     assert provider.client.api_key == "sk-or-test-123"
 
     # Resolve model with registered provider
-    model = models.resolve_model("openrouter:openai/gpt-6-luna")
-    assert model.model_name == "openai/gpt-6-luna"
+    model = models.resolve_model("openrouter:openai/gpt-4o-mini")
+    assert model.model_name == "openai/gpt-4o-mini"
 
 
 @pytest.mark.asyncio
@@ -78,11 +78,17 @@ async def test_gemini_and_ollama_providers():
 async def test_resolve_agent_string_shortcuts():
     models = create_models()
     models.set_provider("openrouter", api_key="sk-or-test")
+    models.set_provider("openai", api_key="sk-openai-test")
 
-    # Normalize shortcut 'gpt-luna 6' -> 'openrouter:openai/gpt-6-luna'
-    agent_luna = resolve_agent("gpt-luna 6", models=models)
-    assert isinstance(agent_luna, Agent)
-    assert agent_luna.model.model_name == "openai/gpt-6-luna"
+    # Normalize shortcut 'openrouter:gpt-4o-mini' -> 'openrouter:openai/gpt-4o-mini'
+    agent_or = resolve_agent("openrouter:gpt-4o-mini", models=models)
+    assert isinstance(agent_or, Agent)
+    assert agent_or.model.model_name == "openai/gpt-4o-mini"
+
+    # Normalize shortcut 'gpt-4o-mini' -> 'openai:gpt-4o-mini'
+    agent_oai = resolve_agent("gpt-4o-mini", models=models)
+    assert isinstance(agent_oai, Agent)
+    assert agent_oai.model.model_name == "gpt-4o-mini"
 
     # Test model shortcut
     agent_test = resolve_agent("test")
@@ -96,14 +102,14 @@ async def test_resolve_agent_dict_spec():
         "agent": {
             "model": {
                 "provider": "openrouter",
-                "modelId": "openai/gpt-6-luna",
+                "modelId": "openai/gpt-4o-mini",
                 "apiKey": "sk-or-nested-test",
             }
         }
     }
     agent = resolve_agent(spec_pi_durable)
     assert isinstance(agent, Agent)
-    assert agent.model.model_name == "openai/gpt-6-luna"
+    assert agent.model.model_name == "openai/gpt-4o-mini"
 
     # Flat dict spec
     spec_flat = {

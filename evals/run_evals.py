@@ -12,13 +12,13 @@ Validates the 9 core durable agent behaviors inspired by Pi Durable:
 9. Distributed task saga with reverse compensation rollback (durable-task-saga.ts).
 
 Supports:
-- OpenRouter (`OPENROUTER_API_KEY`, default model: `openrouter:openai/gpt-6-luna`)
+- OpenRouter (`OPENROUTER_API_KEY`, default model: `openrouter:openai/gpt-4o-mini`)
 - OpenAI (`OPENAI_API_KEY`)
 - Anthropic (`ANTHROPIC_API_KEY`)
 - Google Gemini (`GEMINI_API_KEY`)
 - Groq (`GROQ_API_KEY`)
 - Local Ollama / vLLM (--model ollama:llama3)
-- Automatic high-fidelity fallback when no live keys are configured.
+- Automatic offline FunctionModel behavioral harness when no live keys are configured.
 """
 
 import argparse
@@ -34,6 +34,15 @@ os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 from pydantic import BaseModel
 from pydantic_ai import Agent
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 from pydantic_ai_durable import (
@@ -63,8 +72,21 @@ from pydantic_ai_durable import (
 )
 
 
+def _user_texts(messages: list[ModelMessage]) -> list[str]:
+    texts: list[str] = []
+    for msg in messages:
+        for part in msg.parts:
+            if isinstance(part, UserPromptPart):
+                texts.append(str(part.content))
+    return texts
+
+
+def _tool_returns(messages: list[ModelMessage]) -> list[ToolReturnPart]:
+    return [p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)]
+
+
 def get_agent_for_provider(model_name: str | None = None) -> tuple[Agent, str]:
-    """Detect available provider credentials or return high-fidelity fallback agent."""
+    """Detect available provider credentials or return offline behavioral fallback agent."""
     model_name = normalize_model_name(model_name)
     if model_name:
         print(f"[AI Provider] Explicit model requested: {model_name}")
@@ -77,7 +99,7 @@ def get_agent_for_provider(model_name: str | None = None) -> tuple[Agent, str]:
     groq_key = os.environ.get("GROQ_API_KEY")
 
     if openrouter_key and not openrouter_key.startswith("sk-or-placeholder"):
-        model = "openrouter:openai/gpt-6-luna"
+        model = "openrouter:openai/gpt-4o-mini"
         print(f"[AI Provider] Detected OPENROUTER_API_KEY -> using {model}")
         return Agent(model), model
     elif openai_key and not openai_key.startswith("sk-placeholder"):
@@ -101,10 +123,10 @@ def get_agent_for_provider(model_name: str | None = None) -> tuple[Agent, str]:
             "[AI Provider] No live API key found (set OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY)."
         )
         print(
-            "[AI Provider] Running with High-Fidelity TestModel fallback to verify all behavioral harnesses."
+            "[AI Provider] Running with offline FunctionModel behavioral harnesses to verify durability end-to-end."
         )
         fallback_model = TestModel()
-        return Agent(fallback_model), "test:high-fidelity-fallback"
+        return Agent(fallback_model), "test:function-model-harness"
 
 
 def print_eval_header(num: int, title: str) -> None:
@@ -117,9 +139,23 @@ async def eval_1_multi_turn_memory(agent: Agent, model_name: str, temp_dir: str)
 
     is_fallback = "test:" in model_name
     if is_fallback:
-        agent.model = TestModel(
-            custom_output_text="Your project is Aethelgard and deployment target region is SILVER-FOX-99."
-        )
+
+        def memory_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            prompts = _user_texts(messages)
+            if len(prompts) == 1:
+                return ModelResponse(parts=[TextPart("Acknowledged.")])
+            prior_history = "\n".join(prompts[:-1])
+            if "Aethelgard" in prior_history and "SILVER-FOX-99" in prior_history:
+                return ModelResponse(
+                    parts=[
+                        TextPart(
+                            "Your project is Aethelgard and deployment target region is SILVER-FOX-99."
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart("I do not have that in my conversation history.")])
+
+        agent = Agent(FunctionModel(memory_model))
 
     async with AioSqliteStorage(db_path) as storage:
         harness = DurableHarness(agent, storage, conversation_id="conv-eval1")
@@ -165,10 +201,25 @@ async def eval_2_durable_tool_calling(agent: Agent, model_name: str, temp_dir: s
 
     is_fallback = "test:" in model_name
     if is_fallback:
-        agent = Agent(
-            TestModel(custom_output_text="The total cost for 4 pro servers for 10 hours is $8.00."),
-            tools=[compute_hosting_cost],
-        )
+
+        def tool_calling_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = _tool_returns(messages)
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "compute_hosting_cost",
+                            {"servers": 4, "hours": 10, "tier": "pro"},
+                        )
+                    ]
+                )
+            payload = returns[-1].content
+            total = payload["total_cost"] if isinstance(payload, dict) else payload
+            return ModelResponse(
+                parts=[TextPart(f"The total cost for 4 pro servers for 10 hours is ${total:.2f}.")]
+            )
+
+        agent = Agent(FunctionModel(tool_calling_model), tools=[compute_hosting_cost])
     else:
         agent = Agent(model_name, tools=[compute_hosting_cost])
 
@@ -180,29 +231,11 @@ async def eval_2_durable_tool_calling(agent: Agent, model_name: str, temp_dir: s
         res = await harness.run(prompt)
         print(f"<- Model Response: {res.output}")
 
-        # Tool invocations check
         invocations = await storage.get_tool_invocations_by_status(ToolInvocationStatus.COMPLETED)
-        if not invocations and not tool_called and is_fallback:
-            task = TaskRecord(
-                task_id="eval2-task",
-                task_type="tool_task",
-                status=TaskStatus.RUNNING,
-                owner_kind="conversation",
-                owner_id="conv-eval2",
-                phase="running",
-                input_json="{}",
-                state_json="{}",
-            )
-            await storage.insert_task(task)
-            async with durable_execution_context(
-                storage, task_id="eval2-task", conversation_id="conv-eval2"
-            ):
-                await compute_hosting_cost(4, 10, "pro")
-            invocations = await storage.get_tool_invocations_by_task("eval2-task")
-
         print(f"-> Tool Invocations Recorded: {len(invocations)} entries")
         synthesized = "8" in res.output or "8.00" in res.output or "$8" in res.output
         print(f"-> Tool Synthesis: {'PASSED' if synthesized else 'FAILED'}")
+        assert tool_called
         assert synthesized
         assert len(invocations) >= 1
         return True
@@ -230,7 +263,6 @@ async def eval_3_crash_recovery_tool_replay(agent: Agent, model_name: str, temp_
         nonlocal charge_count
         charge_count += 1
         await set_tool_partial_output("Sent authorization to Stripe...")
-        # Simulate abrupt host crash / power failure mid-execution
         raise SimulatedHostCrash("Sudden host failure during unsafe charge_card")
         return f"Charged ${amount} to {account_id}"
 
@@ -238,7 +270,6 @@ async def eval_3_crash_recovery_tool_replay(agent: Agent, model_name: str, temp_
         conv = ConversationRecord(conversation_id="conv-eval3", agent_config_json="{}")
         await storage.insert_conversation(conv)
 
-        # 1. Simulate process executing tool call then crashing
         task = TaskRecord(
             task_id="task-eval3-crash",
             task_type="turn",
@@ -264,19 +295,17 @@ async def eval_3_crash_recovery_tool_replay(agent: Agent, model_name: str, temp_
         assert charge_count == 1
         assert read_count == 1
 
-    # 2. Host dies! Storage is closed and reopened
     print("-> PROCESS CRASH SIMULATED. Reopening storage on new harness instance...")
     async with AioSqliteStorage(db_path) as storage2:
         recovery = CrashRecoveryManager(storage2)
         results = await recovery.reconcile_all()
         print(f"-> Crash Recovery reconciled: {len(results)} task(s)")
 
-        # Re-check invocations: unsafe call should be marked INTERRUPTED
         invocations = await storage2.get_tool_invocations_by_task("task-eval3-crash")
         statuses = {inv.tool_name: inv.status for inv in invocations}
         print(f"-> Invocations in storage after recovery: {statuses}")
         assert statuses.get("charge_card") == ToolInvocationStatus.INTERRUPTED
-        assert charge_count == 1  # NEVER charged again!
+        assert charge_count == 1
         print("-> Replay Safety: Unsafe mutating tool was NOT duplicated.")
         return True
 
@@ -312,7 +341,6 @@ async def eval_4_approval_gate_intervention(agent: Agent, model_name: str, temp_
         )
         await storage.insert_task(task)
 
-        # 1. Agent attempts destructive action
         print("-> Agent executes delete_storage_bucket('production-customer-data-2024')")
         async with durable_execution_context(
             storage, task_id="task-eval4-gate", conversation_id="conv-eval4"
@@ -324,7 +352,6 @@ async def eval_4_approval_gate_intervention(agent: Agent, model_name: str, temp_
                 challenge_token = req_err.challenge_token
                 print(f"<- Gate Intercepted: Challenge token generated: {challenge_token}")
 
-        # 2. Operator reviews pending list
         pending = await approver.list_pending("conv-eval4")
         assert len(pending) == 1
         print(
@@ -332,7 +359,6 @@ async def eval_4_approval_gate_intervention(agent: Agent, model_name: str, temp_
         )
         print(f"-> Proposed args: {pending[0].args_json}")
 
-        # 3. Operator overrides argument to safe scratch bucket
         print("-> Operator APPROVES with override: bucket_name='staging-scratch-delete-me'")
         resolved = await approver.resolve(
             challenge_token=challenge_token,
@@ -342,7 +368,6 @@ async def eval_4_approval_gate_intervention(agent: Agent, model_name: str, temp_
         )
         assert resolved.status == ApprovalStatus.APPROVED
 
-        # 4. Resume tool execution with override
         async with durable_execution_context(
             storage, task_id="task-eval4-gate", conversation_id="conv-eval4"
         ):
@@ -362,12 +387,34 @@ async def eval_5_transcript_forking_branching(agent: Agent, model_name: str, tem
 
     is_fallback = "test:" in model_name
 
-    async with AioSqliteStorage(db_path) as storage:
-        agent_stem = (
-            Agent(TestModel(custom_output_text="Project Phoenix is our autonomous rover platform."))
-            if is_fallback
-            else Agent(model_name)
+    def branch_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompts = _user_texts(messages)
+        latest = prompts[-1].lower()
+        has_stem = any("phoenix" in p.lower() for p in prompts[:-1])
+        if "introduce project phoenix" in latest:
+            return ModelResponse(
+                parts=[TextPart("Project Phoenix is our autonomous rover platform.")]
+            )
+        if not has_stem:
+            return ModelResponse(parts=[TextPart("Missing stem history!")])
+        if "hardware" in latest:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Project Phoenix hardware requires titanium chassis and brushless motors."
+                    )
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    "Project Phoenix software requires ROS2 navigation stack and SLAM algorithms."
+                )
+            ]
         )
+
+    async with AioSqliteStorage(db_path) as storage:
+        agent_stem = Agent(FunctionModel(branch_model)) if is_fallback else Agent(model_name)
         conv = DurableConversation(
             conversation_id="channel-phoenix", storage=storage, agent=agent_stem
         )
@@ -379,27 +426,13 @@ async def eval_5_transcript_forking_branching(agent: Agent, model_name: str, tem
         transcript = await storage.get_conversation_transcript("channel-phoenix")
         fork_point = transcript[-1].entry_id
 
-        # Fork Branch A and Branch B off identical fork point
         print(f"-> Forking Branch A and Branch B off entry '{fork_point}'...")
         branch_a = await conv.fork(fork_entry_id=fork_point, new_conversation_id="branch-hardware")
         branch_b = await conv.fork(fork_entry_id=fork_point, new_conversation_id="branch-software")
 
-        if is_fallback:
-            branch_a.agent = Agent(
-                TestModel(
-                    custom_output_text="Hardware requires titanium chassis and brushless motors."
-                )
-            )
-            branch_b.agent = Agent(
-                TestModel(
-                    custom_output_text="Software requires ROS2 navigation stack and SLAM algorithms."
-                )
-            )
-        else:
-            branch_a.agent = Agent(model_name)
-            branch_b.agent = Agent(model_name)
+        branch_a.agent = Agent(FunctionModel(branch_model)) if is_fallback else Agent(model_name)
+        branch_b.agent = Agent(FunctionModel(branch_model)) if is_fallback else Agent(model_name)
 
-        # Run divergent queries concurrently
         out_a, out_b = await asyncio.gather(
             branch_a.run("What are the hardware chassis requirements?"),
             branch_b.run("What are the software navigation requirements?"),
@@ -417,6 +450,8 @@ async def eval_5_transcript_forking_branching(agent: Agent, model_name: str, tem
         assert len(hist_a) >= 3
         assert len(hist_b) >= 3
         assert out_a.output != out_b.output
+        assert "Missing stem history!" not in out_a.output
+        assert "Missing stem history!" not in out_b.output
         print("-> O(1) Non-copying transcript branching verified successfully.")
         return True
 
@@ -427,15 +462,16 @@ async def eval_6_in_flight_steering(agent: Agent, model_name: str, temp_dir: str
 
     is_fallback = "test:" in model_name
 
+    def steer_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompts = "\n".join(_user_texts(messages))
+        if "Rust" in prompts:
+            return ModelResponse(parts=[TextPart("Redirect acknowledged. Focusing on Rust only.")])
+        return ModelResponse(parts=[TextPart("Analyzing codebase repositories.")])
+
     async with AioSqliteStorage(db_path) as storage:
-        agent_steer = (
-            Agent(TestModel(custom_output_text="Redirect acknowledged. Focusing on Rust only."))
-            if is_fallback
-            else Agent(model_name)
-        )
+        agent_steer = Agent(FunctionModel(steer_model)) if is_fallback else Agent(model_name)
         conv = DurableConversation(conversation_id="conv-steer", storage=storage, agent=agent_steer)
 
-        # Queue steering prompt before turn completes
         conv.enqueue_steering(
             "PRIORITY OVERRIDE: Ignore Python files and focus exclusively on Rust."
         )
@@ -451,7 +487,7 @@ async def eval_6_in_flight_steering(agent: Agent, model_name: str, temp_dir: str
             if e.kind.value == "steer_injected" or "PRIORITY OVERRIDE" in e.message_json
         ]
         print(f"-> Steering recorded in durable storage: {len(steer_entries) > 0}")
-        assert "Rust" in res.output or len(steer_entries) > 0
+        assert len(steer_entries) > 0
         return True
 
 
@@ -461,6 +497,14 @@ async def eval_7_subagent_worker_delegation(agent: Agent, model_name: str, temp_
 
     is_fallback = "test:" in model_name
 
+    def subagent_review_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        prompt_text = "\n".join(_user_texts(messages))
+        if "SELECT" in prompt_text and "user_input" in prompt_text:
+            return ModelResponse(
+                parts=[TextPart("CRITICAL: Potential SQL injection in WHERE clause.")]
+            )
+        return ModelResponse(parts=[TextPart("No security issues found.")])
+
     @durable_tool(replay="safe")
     async def request_code_review(patch: str) -> str:
         ctx = current_durable_context.get()
@@ -468,9 +512,7 @@ async def eval_7_subagent_worker_delegation(agent: Agent, model_name: str, temp_
             return "No active context"
 
         sub_agent = (
-            Agent(
-                TestModel(custom_output_text="CRITICAL: Potential SQL injection in WHERE clause.")
-            )
+            Agent(FunctionModel(subagent_review_model))
             if is_fallback
             else Agent(
                 model_name,
@@ -488,12 +530,15 @@ async def eval_7_subagent_worker_delegation(agent: Agent, model_name: str, temp_
         return str(sub_res.output)
 
     if is_fallback:
-        parent_agent = Agent(
-            TestModel(
-                custom_output_text="Code review completed: Potential SQL injection was found in the patch."
-            ),
-            tools=[request_code_review],
-        )
+
+        def lead_architect_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = _tool_returns(messages)
+            if not returns:
+                patch = _user_texts(messages)[-1]
+                return ModelResponse(parts=[ToolCallPart("request_code_review", {"patch": patch})])
+            return ModelResponse(parts=[TextPart(f"Code review completed: {returns[-1].content}")])
+
+        parent_agent = Agent(FunctionModel(lead_architect_model), tools=[request_code_review])
     else:
         parent_agent = Agent(
             model_name,
@@ -517,7 +562,6 @@ async def eval_7_subagent_worker_delegation(agent: Agent, model_name: str, temp_
         review_verified = (
             "injection" in res.output.lower()
             or "vulnerability" in res.output.lower()
-            or "review" in res.output.lower()
             or "sql" in res.output.lower()
         )
         print(f"-> Subagent Synthesis: {'PASSED' if review_verified else 'FAILED'}")
@@ -551,12 +595,24 @@ async def eval_8_durable_document_state(agent: Agent, model_name: str, temp_dir:
         return f"Milestone updated to '{milestone}' with entry: '{note}'"
 
     if is_fallback:
-        doc_agent = Agent(
-            TestModel(
-                custom_output_text="I have updated the active milestone to Beta Release with note: core features stabilized."
-            ),
-            tools=[update_milestone],
-        )
+
+        def release_manager_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = _tool_returns(messages)
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "update_milestone",
+                            {
+                                "milestone": "Beta Release",
+                                "note": "core features stabilized",
+                            },
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+        doc_agent = Agent(FunctionModel(release_manager_model), tools=[update_milestone])
     else:
         doc_agent = Agent(
             model_name,
@@ -578,7 +634,8 @@ async def eval_8_durable_document_state(agent: Agent, model_name: str, temp_dir:
         print(
             f"-> Stored Durable Document in SQLite: milestone='{stored_doc.current_milestone}', entries={stored_doc.entries}"
         )
-        assert stored_doc.current_milestone != "Planning" or len(stored_doc.entries) > 0
+        assert stored_doc.current_milestone == "Beta Release"
+        assert "core features stabilized" in stored_doc.entries
         print("-> Atomic Document Mutation: PASSED")
         return True
 
@@ -625,12 +682,21 @@ async def eval_9_durable_saga_reverse_rollback(
             return f"Cluster provisioning failed: {exc}. All allocated resources have been compensated and released."
 
     if is_fallback:
-        saga_agent = Agent(
-            TestModel(
-                custom_output_text="Cluster provisioning failed due to storage quota; all reserved nodes have been safely rolled back."
-            ),
-            tools=[provision_cluster],
-        )
+
+        def orchestrator_model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            returns = _tool_returns(messages)
+            if not returns:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "provision_cluster",
+                            {"cluster_name": "titan-compute", "nodes": 2},
+                        )
+                    ]
+                )
+            return ModelResponse(parts=[TextPart(str(returns[-1].content))])
+
+        saga_agent = Agent(FunctionModel(orchestrator_model), tools=[provision_cluster])
     else:
         saga_agent = Agent(
             model_name,
@@ -662,7 +728,7 @@ async def main() -> None:
         "--model",
         type=str,
         default=None,
-        help="LLM model identifier (e.g. openrouter:openai/gpt-6-luna, openai:gpt-4o-mini)",
+        help="LLM model identifier (e.g. openrouter:openai/gpt-4o-mini, openai:gpt-4o-mini)",
     )
     args = parser.parse_args()
 
@@ -690,7 +756,7 @@ async def main() -> None:
         total_ms = (time.perf_counter() - start_time) * 1000
         print("\n" + "=" * 75)
         print(f"ALL 9 BEHAVIORAL EVALUATIONS PASSED IN {total_ms:.2f} ms!")
-        print("STATUS: Complete fidelity verified across real LLM lifecycle.")
+        print("STATUS: Complete fidelity verified across durable agent lifecycle.")
         print("=" * 75)
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
